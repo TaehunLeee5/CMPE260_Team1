@@ -10,6 +10,7 @@ from pathlib import Path
 from collections import Counter
 from statistics import mean, pstdev
 from time import perf_counter
+from training.gspo import clipped_route_loss
 
 import torch
 from peft import PeftModel
@@ -163,7 +164,22 @@ def _step_branch_scores(policy, step):
     return [(scores[i], step["token_log_probs"][i]) for i in positions]
 
 
-def _later_epoch(policy, optimizer, active, routes, trainable, frozen, clip_range, max_grad_norm, epoch):
+def _route_log_probs(policy, episode):
+    """Gather current and recorded scores for one route."""
+    current_scores = []
+    old_scores = []
+
+    for step in episode["steps"]:
+        for current, old in _step_branch_scores(policy, step):
+            current_scores.append(current)
+            old_scores.append(old)
+
+    current_log_probs = torch.stack(current_scores).float()
+    old_log_probs = current_log_probs.new_tensor(old_scores)
+    return current_log_probs, old_log_probs
+
+
+def _later_epoch(policy, optimizer, active, routes, trainable, frozen, clip_range, max_grad_norm, epoch, objective="grpo"):
     """One more clipped update on the same batch; the policy has moved since collection.
 
     The recorded behavior probabilities stay the "old" ones, so ratios now differ
@@ -180,6 +196,25 @@ def _later_epoch(policy, optimizer, active, routes, trainable, frozen, clip_rang
     policy.model.train()
     with tqdm(total=sum(count for _, _, count in active), desc=f"Epoch {epoch} gradients", unit="token") as progress:
         for episode, advantage, count in active:
+            if objective == "gspo":
+                current, old = _route_log_probs(policy, episode)
+                loss, ratio = clipped_route_loss(current, old, advantage, clip_range)
+                if not torch.isfinite(loss) or not torch.isfinite(ratio):
+                    raise RuntimeError("Nonfinite GSPO loss or ratio.")
+
+                ratio_value = ratio.detach().item()
+                ratios.append(ratio_value)
+                clipped += (
+                    (advantage > 0 and ratio_value > 1 + clip_range)
+                    or (advantage < 0 and ratio_value < 1 - clip_range)
+                )
+
+                loss = loss / routes
+                loss.backward()
+                stats["loss"] += loss.detach().item()
+                progress.update(count)
+                continue
+
             for step in episode["steps"]:
                 branches = _step_branch_scores(policy, step)
                 if not branches:
@@ -200,7 +235,8 @@ def _later_epoch(policy, optimizer, active, routes, trainable, frozen, clip_rang
                 progress.update(len(branches))
     if any(p.grad is not None for p, _ in frozen):
         raise RuntimeError("A frozen base parameter received a gradient.")
-    stats.update(branch_tokens=len(ratios), clipped_fraction=clipped / len(ratios),
+    stats.update(branch_tokens=sum(count for _, _, count in active),
+                 ratio_unit="route" if objective == "gspo" else "token", clipped_fraction=clipped / len(ratios),
                  ratio_mean=mean(ratios), ratio_min=min(ratios), ratio_max=max(ratios))
     norm = torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm, error_if_nonfinite=True)
     stats["gradient_norm_before_clipping"] = norm.item()
@@ -217,7 +253,7 @@ def _later_epoch(policy, optimizer, active, routes, trainable, frozen, clip_rang
 
 
 def grpo_update(policy, groups, optimizer, clip_range=0.2, max_grad_norm=1.0, atol=1e-4,
-                *, check_post_update=True, min_advantage_std=None, update_epochs=1):
+                *, check_post_update=True, min_advantage_std=None, update_epochs=1, objective="grpo"):
     """Accumulate exact masked-token updates; reject stale/mismatched behavior scores.
 
     The first epoch runs on-policy, so every recorded behavior probability must be
@@ -281,6 +317,31 @@ def grpo_update(policy, groups, optimizer, clip_range=0.2, max_grad_norm=1.0, at
         policy.model.train()
         with tqdm(total=total_tokens, desc="Accumulating gradients", unit="token") as progress:
             for episode, advantage, count in active:
+                if objective == "gspo":
+                    current, old = _route_log_probs(policy, episode)
+                    differences = current.detach() - old
+                    max_error = differences.abs().max().item()
+                    if not math.isfinite(max_error) or max_error > atol:
+                        raise RuntimeError("Recorded and current token scores differ.")
+
+                    result["max_initial_token_log_prob_error"] = max(
+                        result["max_initial_token_log_prob_error"], max_error
+                    )
+                    result["max_initial_ratio_error"] = max(
+                        result["max_initial_ratio_error"],
+                        differences.expm1().abs().max().item(),
+                    )
+
+                    loss, ratio = clipped_route_loss(current, old, advantage, clip_range)
+                    if not torch.isfinite(loss) or not torch.isfinite(ratio):
+                        raise RuntimeError("Nonfinite GSPO loss or ratio.")
+
+                    loss = loss / len(rows)
+                    loss.backward()
+                    result["loss"] += loss.detach().item()
+                    progress.update(count)
+                    continue
+
                 for step in episode["steps"]:
                     branches = _step_branch_scores(policy, step)
                     if not branches:
@@ -315,7 +376,7 @@ def grpo_update(policy, groups, optimizer, clip_range=0.2, max_grad_norm=1.0, at
         result["optimizer_steps"] = 1
         for epoch in range(2, update_epochs + 1):
             stats = _later_epoch(policy, optimizer, active, len(rows), trainable, frozen,
-                                 clip_range, max_grad_norm, epoch)
+                                 clip_range, max_grad_norm, epoch, objective=objective)
             result["later_epochs"].append(stats)
             if not stats["optimizer_step_applied"]:
                 break  # Everything is clipped; further epochs would also be zero.
@@ -367,6 +428,7 @@ def compact_report(groups, max_clicks, reward="success"):
 
 
 DEFAULTS = {
+    "objective": "grpo",
     "tasks": "data/processed/final_v2_5000/train.json",
     "val_tasks": "data/processed/final_v2_5000/val.json",
     "articles": "data/processed/articles.json", "distance": [2, 3, 4],
@@ -434,7 +496,8 @@ def run_training(runner, optimizer, tasks, val_tasks, output, batches, config, p
         update = grpo_update(policy, groups, optimizer, config["clip_range"], config["max_grad_norm"],
                              check_post_update=should_validate,
                              min_advantage_std=config.get("min_advantage_std"),
-                             update_epochs=config.get("update_epochs", 1))
+                             update_epochs=config.get("update_epochs", 1),
+                             objective=config.get("objective", "grpo"))
         update_seconds = perf_counter() - updating_at
         del groups
         validation_at = perf_counter()
@@ -511,6 +574,7 @@ def main():
     parser.add_argument("--batches", type=int, help="Total target batches, including completed ones (new run default: 5).")
     parser.add_argument("--output", type=Path, help="A new run directory; inferred on resume.")
     parser.add_argument("--resume", type=Path, help="Run directory or its latest complete checkpoint.")
+    parser.add_argument("--objective", choices=["grpo", "gspo"])
     args = parser.parse_args()
     supplied = {key: str(value) if isinstance(value, Path) else value
                 for key, value in vars(args).items() if key in DEFAULTS and value is not None}
