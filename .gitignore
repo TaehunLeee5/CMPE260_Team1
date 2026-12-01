@@ -45,3 +45,5 @@ Thumbs.db
 
 #VS Code settings
 .vscode/settings.json
+/.idea
+/data
