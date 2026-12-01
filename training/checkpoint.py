@@ -9,6 +9,7 @@ import torch
 
 
 def capture_rng():
+    """Snapshot the Python, NumPy, PyTorch and CUDA random streams in a form torch.save can store."""
     numpy = np.random.get_state()
     return {
         "python": random.getstate(), "torch": torch.get_rng_state(),
@@ -19,6 +20,7 @@ def capture_rng():
 
 
 def restore_rng(state):
+    """Put back the random streams that capture_rng saved."""
     random.setstate(state["python"])
     torch.set_rng_state(state["torch"])
     numpy = state["numpy"]
@@ -39,6 +41,11 @@ def write_json(path, value):
 
 
 def save_checkpoint(policy, optimizer, destination, state, report=None, critic=None):
+    """Write the adapter, optimizer, random streams, progress and optional critic, then move them into place at once.
+
+    The files are staged in a temporary folder and renamed, so a crash never leaves a
+    half-written checkpoint that resume would pick up.
+    """
     destination = Path(destination)
     if destination.exists():
         raise FileExistsError(f"Checkpoint already exists: {destination}")
@@ -61,6 +68,7 @@ def save_checkpoint(policy, optimizer, destination, state, report=None, critic=N
 
 
 def read_checkpoint(path):
+    """Load a checkpoint's trainer_state.pt and check its format version."""
     state = torch.load(Path(path) / "trainer_state.pt", map_location="cpu", weights_only=True)
     if state["format_version"] != 1:
         raise ValueError("Unsupported training checkpoint format.")
@@ -68,6 +76,7 @@ def read_checkpoint(path):
 
 
 def restore_training_state(policy, optimizer, state):
+    """Restore the optimizer and random streams after checking the trainable parameters match."""
     names = [name for name, p in policy.model.named_parameters() if p.requires_grad]
     if names != state["parameter_names"]:
         raise ValueError("Trainable parameter names/order do not match the checkpoint.")

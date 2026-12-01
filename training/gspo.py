@@ -5,9 +5,15 @@ from time import perf_counter
 import torch
 from tqdm import tqdm
 
-from training.grpo import _step_branch_scores, prepare_update
+from training import trainer
+from training.trainer import prepare_update, run_epochs, step_branch_scores
 
 NONFINITE = "A route probability ratio became nonfinite; optimizer was not stepped."
+SETTINGS = {
+    "algorithm": "constrained_route_gspo",
+    "advantage_divisor": "max(population_std, min_advantage_std)",
+    "loss_normalization": "route_ratio_exp_mean_log_ratio_over_branch_tokens_then_mean_all_routes",
+}
 
 
 def route_clipped(ratio, advantage, clip_range):
@@ -33,7 +39,7 @@ def _route_gradient(policy, episode, check_atol, progress):
     """
     differences = []
     for step in episode["steps"]:
-        branches = _step_branch_scores(policy, step)
+        branches = step_branch_scores(policy, step)
         if not branches:
             continue
         total = 0
@@ -99,25 +105,24 @@ def _sequence_epoch(policy, active, routes, trainable, clip_range, check_atol, d
     return stats
 
 
-def _step(optimizer, trainable, frozen, max_grad_norm, stats):
-    """Clip the gradient norm, then step if it is nonzero. Returns whether a step was taken.
-
-    A zero gradient (every active route clipped) takes no step, because AdamW would
-    still move the weights from its momentum.
-    """
-    if any(p.grad is not None for p, _ in frozen):
-        raise RuntimeError("A frozen base parameter received a gradient.")
-    if all(p.grad is None for p in trainable):
-        stats["gradient_norm_before_clipping"] = 0.0
-        return False
-    norm = torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm, error_if_nonfinite=True)
-    stats["gradient_norm_before_clipping"] = norm.item()
-    if norm.item() == 0:
-        return False
-    optimizer.step()
-    if not all(p._version == before for p, before in frozen) or not all(torch.isfinite(p).all() for p in trainable):
-        raise RuntimeError("Frozen weights changed or adapter values became nonfinite.")
-    return True
+def check_route_ratios(policy, active, clip_range, result):
+    """Report every active route's ratio s after the update in result["post_update_route_ratio"]."""
+    policy.model.eval()
+    started = perf_counter()
+    ratios = []
+    with torch.no_grad():
+        for episode, _, _ in active:
+            differences = [current.item() - old for step in episode["steps"]
+                           for current, old in step_branch_scores(policy, step)]
+            ratio = math.exp(mean(differences))
+            if not math.isfinite(ratio):
+                raise RuntimeError("A post-update route ratio is nonfinite.")
+            ratios.append(ratio)
+    result["post_update_route_ratio"] = {
+        "mean": mean(ratios), "min": min(ratios), "max": max(ratios),
+        "fraction_outside_clip_range": mean(not 1 - clip_range <= r <= 1 + clip_range for r in ratios),
+    }
+    result["timings"]["post_check_seconds"] = perf_counter() - started
 
 
 def gspo_update(policy, groups, optimizer, clip_range, max_grad_norm=1.0, atol=1e-4,
@@ -137,62 +142,32 @@ def gspo_update(policy, groups, optimizer, clip_range, max_grad_norm=1.0, atol=1
     if not active:
         result["skip_reason"] = "No nonzero advantages with trainable token choices."
         return result
-    frozen = [(p, p._version) for p in policy.model.parameters() if not p.requires_grad]
-    initial = [p.detach().clone() for p in trainable]
     try:
-        for epoch in range(1, update_epochs + 1):
-            epoch_started = perf_counter()
-            optimizer.zero_grad(set_to_none=True)
-            policy.model.train()
-            stats = _sequence_epoch(policy, active, len(rows), trainable, clip_range,
-                                    check_atol=atol if epoch == 1 else None,
-                                    description=f"GSPO epoch {epoch} gradients")
-            stats["epoch"] = epoch
-            stepped = _step(optimizer, trainable, frozen, max_grad_norm, stats)
-            stats["optimizer_step_applied"] = stepped
-            stats["seconds"] = perf_counter() - epoch_started
-            optimizer.zero_grad(set_to_none=True)
-            if epoch == 1:
-                result["first_epoch"] = stats
-                result["initial_probability_checks_passed"] = True
-                result["max_initial_token_log_prob_error"] = stats["max_abs_log_prob_error"]
-                result["max_initial_ratio_error"] = max(abs(stats["ratio_max"] - 1), abs(stats["ratio_min"] - 1))
-                result["loss"] = stats["loss"]
-                result["gradient_norm_before_clipping"] = stats["gradient_norm_before_clipping"]
-                result["optimizer_step_applied"] = stepped
-                if not stepped:
-                    result["skip_reason"] = "Accumulated adapter gradient is zero."
-                    break
-                result["optimizer_steps"] = 1
-            else:
-                if not stepped:
-                    stats["skip_reason"] = "Every active route was clipped, so the gradient is zero."
-                result["later_epochs"].append(stats)
-                if not stepped:
-                    break
-                result["optimizer_steps"] += 1
-        result["adapters_changed"] = any(not torch.equal(p.detach(), before) for p, before in zip(trainable, initial))
-        result["base_parameter_versions_unchanged"] = all(p._version == before for p, before in frozen)
+        result["first_epoch"] = run_epochs(
+            policy, optimizer, trainable, result,
+            lambda epoch, check_atol: _sequence_epoch(policy, active, len(rows), trainable, clip_range,
+                                                      check_atol, f"GSPO epoch {epoch} gradients"),
+            update_epochs, max_grad_norm, atol, "route")
         result["timings"]["gradient_seconds"] = perf_counter() - started
-        if not check_post_update or not result["optimizer_step_applied"]:
-            return result
-        policy.model.eval()
-        checking_started = perf_counter()
-        ratios = []
-        with torch.no_grad():
-            for episode, _, _ in active:
-                differences = [current.item() - old for step in episode["steps"]
-                               for current, old in _step_branch_scores(policy, step)]
-                ratio = math.exp(mean(differences))
-                if not math.isfinite(ratio):
-                    raise RuntimeError("A post-update route ratio is nonfinite.")
-                ratios.append(ratio)
-        result["post_update_route_ratio"] = {
-            "mean": mean(ratios), "min": min(ratios), "max": max(ratios),
-            "fraction_outside_clip_range": mean(not 1 - clip_range <= r <= 1 + clip_range for r in ratios),
-        }
-        result["timings"]["post_check_seconds"] = perf_counter() - checking_started
+        if check_post_update and result["optimizer_step_applied"]:
+            check_route_ratios(policy, active, clip_range, result)
         return result
     finally:
         optimizer.zero_grad(set_to_none=True)
         policy.model.eval()
+
+
+def check_settings(config, supplied):
+    """A new GSPO run must choose --clip-range, because route ratios stay much closer to 1 than token ratios."""
+    if "clip_range" not in supplied:
+        raise ValueError("GSPO clips route ratios, which stay much closer to 1 than token ratios; "
+                         "choose --clip-range explicitly.")
+
+
+def main():
+    """Train GSPO from the command line; see README.md for the commands."""
+    trainer.main("gspo", gspo_update, SETTINGS, check=check_settings)
+
+
+if __name__ == "__main__":
+    main()
