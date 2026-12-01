@@ -252,20 +252,12 @@ def _later_epoch(policy, optimizer, active, routes, trainable, frozen, clip_rang
     return stats
 
 
-def grpo_update(policy, groups, optimizer, clip_range=0.2, max_grad_norm=1.0, atol=1e-4,
-                *, check_post_update=True, min_advantage_std=None, update_epochs=1, objective="grpo"):
-    """Accumulate exact masked-token updates; reject stale/mismatched behavior scores.
+def prepare_update(policy, groups, optimizer, clip_range, max_grad_norm, update_epochs, min_advantage_std):
+    """Shared GRPO/GSPO checks: advantages per group and the routes that carry a gradient.
 
-    The first epoch runs on-policy, so every recorded behavior probability must be
-    reproduced within atol before the first optimizer step. With update_epochs > 1,
-    each later epoch takes one more clipped step on the same batch (see _later_epoch).
-
-    Keep all weights fixed throughout collection and first-epoch gradient
-    accumulation. Training mode activates non-reentrant layer checkpointing; Qwen
-    and adapter dropout must both be zero. Rollouts and post-update checks run in
-    evaluation mode.
+    Returns (trainable parameters, all routes, active routes, report skeleton); every
+    route is (episode, advantage, decision-token count).
     """
-    started = perf_counter()
     if not groups or not 0 < clip_range < 1 or max_grad_norm <= 0:
         raise ValueError("Provide groups, a clip range in (0, 1), and a positive gradient norm limit.")
     if type(update_epochs) is not int or update_epochs < 1:
@@ -307,6 +299,26 @@ def grpo_update(policy, groups, optimizer, clip_range=0.2, max_grad_norm=1.0, at
         "timings": {"gradient_seconds": 0.0, "post_check_seconds": 0.0},
     }
     optimizer.zero_grad(set_to_none=True)
+    return trainable, rows, active, result
+
+
+def grpo_update(policy, groups, optimizer, clip_range=0.2, max_grad_norm=1.0, atol=1e-4,
+                *, check_post_update=True, min_advantage_std=None, update_epochs=1):
+    """Accumulate exact masked-token updates; reject stale/mismatched behavior scores.
+
+    The first epoch runs on-policy, so every recorded behavior probability must be
+    reproduced within atol before the first optimizer step. With update_epochs > 1,
+    each later epoch takes one more clipped step on the same batch (see _later_epoch).
+
+    Keep all weights fixed throughout collection and first-epoch gradient
+    accumulation. Training mode activates non-reentrant layer checkpointing; Qwen
+    and adapter dropout must both be zero. Rollouts and post-update checks run in
+    evaluation mode.
+    """
+    started = perf_counter()
+    trainable, rows, active, result = prepare_update(
+        policy, groups, optimizer, clip_range, max_grad_norm, update_epochs, min_advantage_std)
+    total_tokens = result["active_branch_tokens"]
     if not active:
         result["skip_reason"] = "No nonzero advantages with trainable token choices."
         return result
@@ -436,7 +448,7 @@ DEFAULTS = {
     "max_input_tokens": 4096, "learning_rate": 3e-5, "clip_range": 0.2,
     "max_grad_norm": 1.0, "val_limit": 200, "eval_every": 10, "min_advantage_std": 0.1,
     "update_epochs": 2, "activation_checkpointing": True, "val_seed": 42, "reward": "progress",
-    "prompt_style": "article_text", "self_links": False, "no_revisits": False,
+    "prompt_style": "article_text", "self_links": False, "no_revisits": False, "method": "grpo",
 }
 
 
@@ -465,8 +477,28 @@ def validate(runner, tasks):
         restore_rng(rng)
 
 
-def run_training(runner, optimizer, tasks, val_tasks, output, batches, config, progress=None):
-    """Take fresh on-policy batches and checkpoint after every completed batch."""
+def update_function(config, critic=None):
+    """GRPO (token ratios), GSPO (one ratio per route) or PPO (critic and GAE advantages).
+
+    Runs started before --method existed are GRPO.
+    """
+    method = config.get("method", "grpo")
+    if method == "grpo":
+        return grpo_update
+    if method == "gspo":
+        from training.gspo import gspo_update
+        return gspo_update
+    if method == "ppo":
+        from training.ppo import ppo_update
+        if critic is None:
+            raise ValueError("PPO needs a critic.")
+        return lambda *args, **kwargs: ppo_update(*args, **kwargs, critic=critic, gamma=config["gamma"],
+                                                  gae_lambda=config["gae_lambda"])
+    raise ValueError(f"Unknown method: {method}")
+
+
+def run_training(runner, optimizer, tasks, val_tasks, output, batches, config, progress=None, critic=None):
+    """Take fresh on-policy batches and checkpoint after every completed batch; PPO also saves its critic."""
     output = Path(output)
     policy = runner.policy
     if progress is None:
@@ -477,7 +509,7 @@ def run_training(runner, optimizer, tasks, val_tasks, output, batches, config, p
             "latest_checkpoint": "checkpoints/batch_000000",
         }
         set_seed(config["seed"])
-        save_checkpoint(policy, optimizer, output / progress["latest_checkpoint"], progress)
+        save_checkpoint(policy, optimizer, output / progress["latest_checkpoint"], progress, critic=critic)
     progress["planned_batches"] = batches
     write_json(output / "report.json", progress)
     for batch in range(progress["completed_batches"] + 1, batches + 1):
@@ -493,11 +525,10 @@ def run_training(runner, optimizer, tasks, val_tasks, output, batches, config, p
         print("Collected groups:", json.dumps(report["group_summary"]), flush=True)
         should_validate = batch % config["eval_every"] == 0 or batch == batches
         updating_at = perf_counter()
-        update = grpo_update(policy, groups, optimizer, config["clip_range"], config["max_grad_norm"],
-                             check_post_update=should_validate,
-                             min_advantage_std=config.get("min_advantage_std"),
-                             update_epochs=config.get("update_epochs", 1),
-                             objective=config.get("objective", "grpo"))
+        update = update_function(config, critic)(
+            policy, groups, optimizer, config["clip_range"], config["max_grad_norm"],
+            check_post_update=should_validate, min_advantage_std=config.get("min_advantage_std"),
+            update_epochs=config.get("update_epochs", 1))
         update_seconds = perf_counter() - updating_at
         del groups
         validation_at = perf_counter()
@@ -533,21 +564,32 @@ def run_training(runner, optimizer, tasks, val_tasks, output, batches, config, p
         progress["history"].append(row)
         progress["latest_checkpoint"] = checkpoint
         report.update(update=update, validation=validation, batch=batch, timings=row["timings"])
-        save_checkpoint(policy, optimizer, output / checkpoint, progress, report)
+        save_checkpoint(policy, optimizer, output / checkpoint, progress, report, critic=critic)
         write_json(output / "report.json", progress)
         if config.get("prune_checkpoints", False) and len(progress["history"]) >= 2:
             previous = progress["history"][-2]
             # Keep validated checkpoints (evaluation candidates) and the latest one (resume).
             if previous["validation"] is None:
                 prune_checkpoint(output / previous["checkpoint"])
-        print("GRPO update:", json.dumps(update, indent=2), flush=True)
+        print(f"{config.get('method', 'grpo').upper()} update:", json.dumps(update, indent=2), flush=True)
         print("Timings:", json.dumps(row["timings"]), flush=True)
         print(f"Saved checkpoint: {output / checkpoint}", flush=True)
     return progress
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train GRPO in fresh batches with validation and batch-boundary resume.")
+    from training.ppo import PPO_DEFAULTS, Critic
+
+    parser = argparse.ArgumentParser(description="Train GRPO, GSPO or PPO in fresh batches with validation and batch-boundary resume.")
+    parser.add_argument("--method", choices=["grpo", "gspo", "ppo"],
+                        help="grpo (default): clip each decision token's ratio; gspo: clip one ratio per "
+                             "route (needs an explicit --clip-range, much smaller than GRPO's 0.2); "
+                             "ppo: per-step GAE advantages from a learned critic.")
+    parser.add_argument("--gae-lambda", type=float, help=f"PPO only. Default: {PPO_DEFAULTS['gae_lambda']}")
+    parser.add_argument("--value-learning-rate", type=float,
+                        help=f"PPO only: critic learning rate. Default: {PPO_DEFAULTS['value_learning_rate']}")
+    parser.add_argument("--value-steps", type=int,
+                        help=f"PPO only: critic steps per batch. Default: {PPO_DEFAULTS['value_steps']}")
     for flag in ["tasks", "val_tasks", "articles"]:
         parser.add_argument("--" + flag.replace("_", "-"), type=Path, help=f"Default: {DEFAULTS[flag]}")
     parser.add_argument("--distance", type=int, nargs="+",
@@ -577,7 +619,8 @@ def main():
     parser.add_argument("--objective", choices=["grpo", "gspo"])
     args = parser.parse_args()
     supplied = {key: str(value) if isinstance(value, Path) else value
-                for key, value in vars(args).items() if key in DEFAULTS and value is not None}
+                for key, value in vars(args).items()
+                if (key in DEFAULTS or key in PPO_DEFAULTS) and value is not None}
     if "distance" in supplied:
         supplied["distance"] = sorted(set(supplied["distance"]))
     payload = None
@@ -594,6 +637,8 @@ def main():
                     return Path(value).resolve() != Path(config[key]).resolve()
                 if key == "distance":
                     return value != distance_list(config[key])
+                if key == "method":
+                    return value != config.get("method", "grpo")
                 return value != config.get(key)
             changed = [key for key, value in supplied.items() if differs(key, value)]
             if changed:
@@ -606,6 +651,18 @@ def main():
                 raise ValueError("Provide --output pointing to a new run directory.")
             output, progress = args.output, None
             config = {**DEFAULTS, **supplied}
+            ppo_flags = [key for key in PPO_DEFAULTS if key in supplied]
+            if config["method"] == "ppo":
+                config = {**DEFAULTS, **PPO_DEFAULTS, **supplied}
+                if not 0 <= config["gae_lambda"] <= 1 or config["value_steps"] < 1 or \
+                        not math.isfinite(config["value_learning_rate"]) or config["value_learning_rate"] <= 0:
+                    raise ValueError("Use 0 <= --gae-lambda <= 1, --value-steps >= 1 and a positive "
+                                     "--value-learning-rate.")
+            elif ppo_flags:
+                raise ValueError(f"Only PPO uses: {', '.join(ppo_flags)}")
+            if config["method"] == "gspo" and "clip_range" not in supplied:
+                raise ValueError("GSPO clips route ratios, which stay much closer to 1 than token ratios; "
+                                 "choose --clip-range explicitly.")
             batches = args.batches if args.batches is not None else 5
         distances = distance_list(config["distance"])
         positive = ["tasks_per_batch", "max_clicks", "max_input_tokens", "val_limit", "eval_every"]
@@ -671,6 +728,10 @@ def main():
             policy.replay_scoring = True
         optimizer = torch.optim.AdamW((p for p in policy.model.parameters() if p.requires_grad),
                                      lr=config["learning_rate"], weight_decay=0.0)
+        critic = None
+        if config.get("method", "grpo") == "ppo":
+            critic = Critic(policy.model.config.hidden_size, policy.model.device, config["value_learning_rate"],
+                            config["value_steps"], width=config["value_width"], seed=config["seed"])
         runtime = {"model": policy.model.name_or_path, "device": str(policy.model.device),
                    "base_dtype": str(next(policy.model.get_base_model().parameters()).dtype),
                    "python": platform.python_version(),
@@ -682,11 +743,17 @@ def main():
             if policy.system_prompt != config["system_prompt"] or policy.observation_template != config["observation_template"]:
                 raise ValueError("Policy prompts changed since the checkpoint.")
             restore_training_state(policy, optimizer, payload)
+            if critic is not None:
+                critic.load_state_dict(payload["critic"])
             del payload
         else:
+            ppo = config["method"] == "ppo"
             config.update(
-                algorithm="constrained_token_grpo", kl_beta=0.0, advantage_std_correction=0,
-                advantage_epsilon=None, advantage_divisor="max(population_std, min_advantage_std)",
+                algorithm={"grpo": "constrained_token_grpo", "gspo": "constrained_route_gspo",
+                           "ppo": "constrained_token_ppo_gae"}[config["method"]],
+                kl_beta=0.0, advantage_std_correction=0, advantage_epsilon=None,
+                advantage_divisor=("population_std_over_decision_steps_in_batch" if ppo
+                                   else "max(population_std, min_advantage_std)"),
                 distance_sampling="balanced_equal_share_per_batch_random_remainder",
                 rollout_decoder=("kv_cached_sampling" if policy.replay_scoring
                                  else "kv_cached_sampling_then_teacher_forced_rescore"),
@@ -697,7 +764,9 @@ def main():
                                  if config["reward"] == "progress" else None),
                 training_scorer=("replay_of_cached_sampling_computation" if policy.replay_scoring
                                  else "one_teacher_forced_pass_per_step"),
-                loss_normalization="mean_branch_tokens_per_route_then_mean_all_routes",
+                loss_normalization=("route_ratio_exp_mean_log_ratio_over_branch_tokens_then_mean_all_routes"
+                                    if config["method"] == "gspo"
+                                    else "mean_branch_tokens_per_route_then_mean_all_routes"),
                 optimizer_steps_per_batch=config["update_epochs"],
                 gradient_checkpointing="non_reentrant" if config["activation_checkpointing"] else "off",
                 post_update_checks="validation_batches", data_sha256=hashes, runtime=runtime,
@@ -706,8 +775,14 @@ def main():
                 lora={"rank": 8, "alpha": 16, "dropout": 0.0, "target_modules": "all-linear"},
                 temperature=1.0, use_cache=False, follow_link_argument="title",
             )
+            if ppo:
+                config.update(critic=("float32 MLP hidden_size-256-tanh-1 on the detached last-prompt-token "
+                                      "hidden state, features standardized by running mean/variance and "
+                                      "clipped to +-10, own AdamW, zero-initialized output"),
+                              value_pass="one_no_grad_forward_per_step_before_policy_epochs")
             output.mkdir(parents=True)
-        summary = run_training(EpisodeRunner(env, policy), optimizer, tasks, val_tasks, output, batches, config, progress)
+        summary = run_training(EpisodeRunner(env, policy), optimizer, tasks, val_tasks, output, batches, config,
+                               progress, critic=critic)
         print(f"Completed batches: {summary['completed_batches']} | optimizer steps: {summary['optimizer_steps']}")
         print(f"Best validation checkpoint: {summary['best_checkpoint']}")
         print(f"Saved: {output / 'report.json'}")

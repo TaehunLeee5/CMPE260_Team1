@@ -38,7 +38,7 @@ def write_json(path, value):
     os.replace(temporary, path)
 
 
-def save_checkpoint(policy, optimizer, destination, state, report=None):
+def save_checkpoint(policy, optimizer, destination, state, report=None, critic=None):
     destination = Path(destination)
     if destination.exists():
         raise FileExistsError(f"Checkpoint already exists: {destination}")
@@ -52,6 +52,8 @@ def save_checkpoint(policy, optimizer, destination, state, report=None):
             "parameter_names": [name for name, p in policy.model.named_parameters() if p.requires_grad],
             "rng": capture_rng(),
         }
+        if critic is not None:
+            payload["critic"] = critic.state_dict()
         torch.save(payload, staging / "trainer_state.pt")
         if report is not None:
             write_json(staging / "report.json", report)
