@@ -336,7 +336,7 @@ def test_progress_episodes_pass_the_training_audit(progress_files):
     """Run real episodes through the runner and the training report path."""
     from environment.episode_runner import EpisodeRunner
     from evaluation.audit_saved_routes import analyze_routes
-    from training.grpo import collect_groups, compact_report
+    from training.trainer import collect_groups, compact_report
 
     class TowardMiddle:
         def choose_action(self, observation, deterministic=False):

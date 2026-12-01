@@ -1,3 +1,4 @@
+import importlib
 import json
 import math
 import sys
@@ -9,8 +10,9 @@ import torch
 from llm_policy_test import (adapter_weights, controlled_grpo_group, count_forwards, force_action,
                              lora_actor, observation, policy)
 from policy.llm_policy import WikiGamePolicy
-from training.grpo import _branch_count, group_advantages, grpo_update
-from training.gspo import _sequence_epoch, _step, gspo_update, route_clipped, route_objective
+from training.grpo import grpo_update
+from training.gspo import _sequence_epoch, gspo_update, route_clipped, route_objective
+from training.trainer import _branch_count, group_advantages, take_step
 
 TRAIN_ARGS = ["--tasks", "train.json", "--val-tasks", "val.json", "--distance", "2",
               "--tasks-per-batch", "1", "--rollouts", "3", "--max-clicks", "3", "--val-limit", "1",
@@ -60,7 +62,7 @@ def first_step_gradients(actor, groups, update, monkeypatch):
 
 
 def tiny_graph_files(root):
-    """A small graph, its distance matrix and train/val tasks where training.grpo looks for them."""
+    """A small graph, its distance matrix and train/val tasks where the training commands look for them."""
     articles = {
         "Start": {"title": "Start", "text": "Start page.", "outgoing": ["Middle", "Other"]},
         "Middle": {"title": "Middle", "text": "Middle page.", "outgoing": ["Goal", "Other"]},
@@ -92,19 +94,19 @@ def tiny_graph_files(root):
     (root / "val.json").write_text(json.dumps(val), encoding="utf-8")
 
 
-def run_cli(monkeypatch, *args):
-    """Run python -m training.grpo with these arguments."""
-    from training import grpo
-    monkeypatch.setattr(sys, "argv", ["grpo", *args])
-    grpo.main()
+def run_cli(monkeypatch, method, *args):
+    """Run python -m training.<method> with these arguments."""
+    module = importlib.import_module(f"training.{method}")
+    monkeypatch.setattr(sys, "argv", [method, *args])
+    module.main()
 
 
 def tiny_training_setup(policy, monkeypatch, tmp_path):
     """Make the training command load the tiny test model and run in tmp_path."""
-    from training import grpo
+    from training import trainer
     tiny_graph_files(tmp_path)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(grpo, "WikiGamePolicy", lambda **kwargs: WikiGamePolicy(
+    monkeypatch.setattr(trainer, "WikiGamePolicy", lambda **kwargs: WikiGamePolicy(
         model=deepcopy(policy.model), tokenizer=policy.tokenizer, **kwargs))
 
 
@@ -206,7 +208,7 @@ def test_clipping_drops_whole_routes(policy, observation, monkeypatch):
     assert stats["clipped_fraction"] == 1 and all(p.grad is None for p in trainable)
     optimizer = torch.optim.AdamW(trainable, lr=1e-3)
     before = [p.detach().clone() for p in trainable]
-    assert not _step(optimizer, trainable, frozen, 1e9, stats)
+    assert not take_step(optimizer, trainable, frozen, 1e9, stats)
     assert all(torch.equal(p.detach(), b) for p, b in zip(trainable, before))
     actor.model.eval()
 
@@ -242,13 +244,13 @@ def test_one_forward_pass_per_step_and_epoch(policy, observation, monkeypatch):
 
 
 def test_training_command_end_to_end(policy, monkeypatch, tmp_path, capsys):
-    """The real CLI with a tiny model: refuse a missing clip range, train, resume, refuse a method change."""
+    """The real CLI with a tiny model: refuse a missing clip range, train, resume, refuse another method."""
     tiny_training_setup(policy, monkeypatch, tmp_path)
     with pytest.raises(SystemExit):
-        run_cli(monkeypatch, *TRAIN_ARGS, "--method", "gspo", "--batches", "1", "--output", "run")
+        run_cli(monkeypatch, "gspo", *TRAIN_ARGS, "--batches", "1", "--output", "run")
     assert "choose --clip-range explicitly" in capsys.readouterr().err
 
-    run_cli(monkeypatch, *TRAIN_ARGS, "--method", "gspo", "--clip-range", "0.05", "--no-revisits",
+    run_cli(monkeypatch, "gspo", *TRAIN_ARGS, "--clip-range", "0.05", "--no-revisits",
             "--batches", "1", "--output", "run")
     report = read_report(tmp_path)
     settings = report["settings"]
@@ -257,20 +259,29 @@ def test_training_command_end_to_end(policy, monkeypatch, tmp_path, capsys):
     assert report["history"][0]["update"]["ratio_level"] == "route"
     assert report["history"][0]["validation"] is not None
 
-    run_cli(monkeypatch, "--resume", "run", "--batches", "2")
+    run_cli(monkeypatch, "gspo", "--resume", "run", "--batches", "2")
     report = read_report(tmp_path)
     assert report["completed_batches"] == 2
     assert all(row["update"]["ratio_level"] == "route" for row in report["history"])
     capsys.readouterr()
     with pytest.raises(SystemExit):
-        run_cli(monkeypatch, "--resume", "run", "--batches", "3", "--method", "grpo")
-    assert "Cannot change training settings on resume: method" in capsys.readouterr().err
+        run_cli(monkeypatch, "grpo", "--resume", "run", "--batches", "3")
+    assert "trained with GSPO; resume it with python -m training.gspo" in capsys.readouterr().err
 
 
-def test_grpo_training_command_still_uses_token_ratios(policy, monkeypatch, tmp_path):
-    """Without --method, training is GRPO exactly as before."""
+def test_grpo_training_command_uses_token_ratios(policy, monkeypatch, tmp_path):
+    """python -m training.grpo trains GRPO, and runs saved before methods were recorded resume as GRPO."""
     tiny_training_setup(policy, monkeypatch, tmp_path)
-    run_cli(monkeypatch, *TRAIN_ARGS, "--batches", "1", "--output", "run")
+    run_cli(monkeypatch, "grpo", *TRAIN_ARGS, "--batches", "1", "--output", "run")
     report = read_report(tmp_path)
     assert report["settings"]["method"] == "grpo" and report["settings"]["algorithm"] == "constrained_token_grpo"
     assert "ratio_level" not in report["history"][0]["update"]
+
+    checkpoint = tmp_path / "run/checkpoints/batch_000001/trainer_state.pt"
+    state = torch.load(checkpoint, weights_only=False)
+    del state["progress"]["settings"]["method"]
+    torch.save(state, checkpoint)
+    with pytest.raises(SystemExit):
+        run_cli(monkeypatch, "ppo", "--resume", "run", "--batches", "2")
+    run_cli(monkeypatch, "grpo", "--resume", "run", "--batches", "2")
+    assert read_report(tmp_path)["completed_batches"] == 2

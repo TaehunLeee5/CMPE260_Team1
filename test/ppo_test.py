@@ -7,9 +7,9 @@ import torch
 from gspo_test import TRAIN_ARGS, first_step_gradients, gspo_group, read_report, run_cli, tiny_training_setup
 from llm_policy_test import adapter_weights, lora_actor, observation, policy
 from policy.llm_policy import WikiGamePolicy
-from training.grpo import _branch_count, group_advantages, grpo_update
-from training.ppo import (Critic, _token_epoch, explained_variance, generalized_advantages, ppo_update,
-                          state_features)
+from training.grpo import grpo_update
+from training.ppo import Critic, explained_variance, generalized_advantages, ppo_update, state_features
+from training.trainer import _branch_count, group_advantages, token_epoch
 
 GAMMA, LAMBDA = 1.0, 0.95
 
@@ -148,7 +148,7 @@ def test_policy_gradient_equals_grpo_with_route_advantages(policy, observation, 
     advantages = group_advantages([e["episode_return"] for e in group])
     routes = [(e, [a] * len(e["steps"]), _branch_count(e)) for e, a in zip(group, advantages)]
     actor.model.train()
-    stats = _token_epoch(actor, routes, len(group), 0.2, 1e-5, "test")
+    stats = token_epoch(actor, routes, len(group), 0.2, 1e-5, "test")
     actor.model.eval()
     actual = {n: p.grad for n, p in actor.model.named_parameters() if p.grad is not None}
     assert expected and expected.keys() == actual.keys()
@@ -239,7 +239,7 @@ def test_rejects_stale_probabilities_and_inconsistent_rewards(policy, observatio
 def test_training_command_end_to_end(policy, monkeypatch, tmp_path, capsys):
     """The real CLI with a tiny model: train PPO, resume with the saved critic, refuse misplaced flags."""
     tiny_training_setup(policy, monkeypatch, tmp_path)
-    run_cli(monkeypatch, *TRAIN_ARGS, "--method", "ppo", "--no-revisits", "--value-steps", "4",
+    run_cli(monkeypatch, "ppo", *TRAIN_ARGS, "--no-revisits", "--value-steps", "4",
             "--batches", "1", "--output", "run")
     report = read_report(tmp_path)
     settings = report["settings"]
@@ -252,7 +252,7 @@ def test_training_command_end_to_end(policy, monkeypatch, tmp_path, capsys):
     state = torch.load(tmp_path / "run/checkpoints/batch_000001/trainer_state.pt", weights_only=True)
     assert state["critic"]["steps"] == 4 and state["critic"]["count"] == first["critic"]["states"]
 
-    run_cli(monkeypatch, "--resume", "run", "--batches", "2")
+    run_cli(monkeypatch, "ppo", "--resume", "run", "--batches", "2")
     report = read_report(tmp_path)
     assert report["completed_batches"] == 2
     second = report["history"][1]["update"]["critic"]
@@ -260,8 +260,8 @@ def test_training_command_end_to_end(policy, monkeypatch, tmp_path, capsys):
 
     capsys.readouterr()
     with pytest.raises(SystemExit):
-        run_cli(monkeypatch, "--resume", "run", "--batches", "3", "--value-steps", "8")
+        run_cli(monkeypatch, "ppo", "--resume", "run", "--batches", "3", "--value-steps", "8")
     assert "Cannot change training settings on resume: value_steps" in capsys.readouterr().err
     with pytest.raises(SystemExit):
-        run_cli(monkeypatch, *TRAIN_ARGS, "--gae-lambda", "0.9", "--batches", "1", "--output", "other")
-    assert "Only PPO uses: gae_lambda" in capsys.readouterr().err
+        run_cli(monkeypatch, "grpo", *TRAIN_ARGS, "--gae-lambda", "0.9", "--batches", "1", "--output", "other")
+    assert "unrecognized arguments: --gae-lambda" in capsys.readouterr().err

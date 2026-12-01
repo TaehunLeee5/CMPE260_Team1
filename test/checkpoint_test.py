@@ -10,7 +10,7 @@ from transformers import Qwen3Config, Qwen3ForCausalLM, set_seed
 
 from training.checkpoint import (capture_rng, read_checkpoint, resolve_resume, restore_rng,
                                  restore_training_state, save_checkpoint)
-from training.grpo import validate
+from training.trainer import validate
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
@@ -76,7 +76,7 @@ def test_checkpoint_restores_next_stochastic_step_and_optimizer(tmp_path, device
 
 
 def test_validation_preserves_all_training_random_streams(monkeypatch):
-    from training import grpo
+    from training import trainer
 
     previous = capture_rng()
     try:
@@ -91,7 +91,7 @@ def test_validation_preserves_all_training_random_streams(monkeypatch):
             torch.rand(12)
             return {"summary": "fixed validation"}
 
-        monkeypatch.setattr(grpo, "evaluate", consuming_validation)
+        monkeypatch.setattr(trainer, "evaluate", consuming_validation)
         assert validate(None, []) == {"summary": "fixed validation"}
         actual = (random.random(), float(np.random.random()), torch.rand(4))
         assert actual[:2] == expected[:2]

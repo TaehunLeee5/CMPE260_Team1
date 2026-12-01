@@ -8,9 +8,9 @@ import random
 import sys
 from collections import Counter
 
-from training import grpo
-from training.grpo import (clipped_token_loss, distance_list, group_advantages,
-                           prune_checkpoint, sample_batch_tasks, validation_subset)
+from training import grpo, trainer
+from training.trainer import (clipped_token_loss, distance_list, group_advantages,
+                              prune_checkpoint, sample_batch_tasks, validation_subset)
 
 
 def test_group_advantages_use_population_std_and_handle_constant_rewards():
@@ -125,15 +125,15 @@ def test_cli_rejects_distance_without_enough_tasks(tmp_path, monkeypatch, capsys
 
 
 def test_defaults_match_final_training_setup():
-    assert grpo.DEFAULTS["distance"] == [2, 3, 4]
-    assert grpo.DEFAULTS["rollouts"] == 8 and grpo.DEFAULTS["tasks_per_batch"] == 4
-    assert grpo.DEFAULTS["min_advantage_std"] == 0.1
-    assert grpo.DEFAULTS["update_epochs"] == 2
-    assert grpo.DEFAULTS["activation_checkpointing"] is True
-    assert grpo.DEFAULTS["reward"] == "progress" and grpo.DEFAULTS["self_links"] is False
-    assert grpo.DEFAULTS["learning_rate"] == 3e-5  # Chosen by the learning-rate pilots.
-    assert grpo.DEFAULTS["val_limit"] == 200 and grpo.DEFAULTS["eval_every"] == 10
-    assert "final_v2_5000" in grpo.DEFAULTS["tasks"] and "final_v2_5000" in grpo.DEFAULTS["val_tasks"]
+    assert trainer.DEFAULTS["distance"] == [2, 3, 4]
+    assert trainer.DEFAULTS["rollouts"] == 8 and trainer.DEFAULTS["tasks_per_batch"] == 4
+    assert trainer.DEFAULTS["min_advantage_std"] == 0.1
+    assert trainer.DEFAULTS["update_epochs"] == 2
+    assert trainer.DEFAULTS["activation_checkpointing"] is True
+    assert trainer.DEFAULTS["reward"] == "progress" and trainer.DEFAULTS["self_links"] is False
+    assert trainer.DEFAULTS["learning_rate"] == 3e-5  # Chosen by the learning-rate pilots.
+    assert trainer.DEFAULTS["val_limit"] == 200 and trainer.DEFAULTS["eval_every"] == 10
+    assert "final_v2_5000" in trainer.DEFAULTS["tasks"] and "final_v2_5000" in trainer.DEFAULTS["val_tasks"]
 
 
 def test_checkpointing_switch_parses(tmp_path, monkeypatch, capsys):
@@ -179,7 +179,7 @@ def test_prune_checkpoint_keeps_route_report(tmp_path):
 def test_no_revisits_flag_turns_the_rule_on(tmp_path, monkeypatch):
     """Regression: BooleanOptionalAction parsed --no-revisits as no_revisits=False."""
     captured = {}
-    real = grpo.WikiGameEnv
+    real = trainer.WikiGameEnv
 
     def stop(*args, **kwargs):
         raise SystemExit("stop")
@@ -187,14 +187,14 @@ def test_no_revisits_flag_turns_the_rule_on(tmp_path, monkeypatch):
     train, val = tmp_path / "train.json", tmp_path / "val.json"
     train.write_text(json.dumps(_tasks({2: 10, 3: 10, 4: 10})), encoding="utf-8")
     val.write_text(json.dumps([{"start": "v", "target": "w", "shortest_distance": 2}]), encoding="utf-8")
-    original = grpo.argparse.ArgumentParser.parse_args
+    original = trainer.argparse.ArgumentParser.parse_args
 
     def spy(self, *args, **kwargs):
         namespace = original(self, *args, **kwargs)
         captured["no_revisits"] = namespace.no_revisits
         raise SystemExit("parsed")
 
-    monkeypatch.setattr(grpo.argparse.ArgumentParser, "parse_args", spy)
+    monkeypatch.setattr(trainer.argparse.ArgumentParser, "parse_args", spy)
     for argv, expected in [(["--no-revisits"], True), ([], None)]:
         monkeypatch.setattr(sys, "argv", ["grpo", "--tasks", str(train), "--val-tasks", str(val),
                                           "--output", str(tmp_path / "run"), *argv])
