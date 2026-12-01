@@ -14,7 +14,8 @@ from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 from environment.environment import WikiGameEnv
 from environment.episode_runner import EpisodeRunner
 from policy.llm_policy import WikiGamePolicy
-from training.grpo import clipped_token_loss, group_advantages, grpo_update
+from training.grpo import grpo_update
+from training.trainer import clipped_token_loss, group_advantages
 
 
 @pytest.fixture(scope="module")
@@ -952,7 +953,7 @@ def test_later_epochs_report_ratios_and_clipping(policy, observation, monkeypatc
 
 
 def test_later_epoch_clips_only_tokens_already_pushed_far_enough(policy, observation, monkeypatch):
-    from training.grpo import _branch_count, _later_epoch
+    from training.trainer import _branch_count, take_step, token_epoch
 
     actor = lora_actor(policy)
     group = controlled_grpo_group(actor, observation, monkeypatch)
@@ -963,11 +964,20 @@ def test_later_epoch_clips_only_tokens_already_pushed_far_enough(policy, observa
                                        for x, c in zip(step["token_log_probs"], step["token_choices"])]
     advantages = group_advantages([e["episode_return"] for e in group])
     assert advantages[0] > 0 > advantages[1]
-    active = [(e, a, _branch_count(e)) for e, a in zip(group, advantages)]
+    active = [(e, [a] * len(e["steps"]), _branch_count(e)) for e, a in zip(group, advantages)]
     trainable = [p for p in actor.model.parameters() if p.requires_grad]
     frozen = [(p, p._version) for p in actor.model.parameters() if not p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=1e-3)
-    stats = _later_epoch(actor, optimizer, active, len(group), trainable, frozen, 0.2, 1e9, 2)
+
+    def later_epoch(routes):
+        """One GRPO epoch after the first: no probability check, then one clipped step."""
+        optimizer.zero_grad(set_to_none=True)
+        actor.model.train()
+        stats = token_epoch(actor, routes, len(group), 0.2, None, "test")
+        stats["optimizer_step_applied"] = take_step(optimizer, trainable, frozen, 1e9, stats)
+        return stats
+
+    stats = later_epoch(active)
     positive_tokens, negative_tokens = active[0][2], active[1][2]
     # Positive advantage and ratio > 1.2: clipped (no gradient). Negative advantage: not clipped.
     assert stats["clipped_fraction"] == pytest.approx(positive_tokens / (positive_tokens + negative_tokens))
@@ -977,8 +987,7 @@ def test_later_epoch_clips_only_tokens_already_pushed_far_enough(policy, observa
 
     # If every token is clipped, the gradient is zero and no step is taken.
     before = [p.detach().clone() for p in trainable]
-    only_positive = [active[0]]
-    stats = _later_epoch(actor, optimizer, only_positive, len(group), trainable, frozen, 0.2, 1e9, 3)
+    stats = later_epoch([active[0]])
     assert stats["clipped_fraction"] == 1 and not stats["optimizer_step_applied"]
     assert all(torch.equal(p.detach(), b) for p, b in zip(trainable, before))
 
@@ -1261,7 +1270,7 @@ def test_grpo_rejects_stale_probabilities_before_stepping(policy, observation, m
 
 
 def test_grpo_cli_collects_audits_and_reports_update(policy, tmp_path, monkeypatch):
-    from training import grpo
+    from training import grpo, trainer
 
     articles = {
         "Start": {"title": "Start", "text": "Start", "outgoing": ["Mid", "Trap"]},
@@ -1278,7 +1287,7 @@ def test_grpo_cli_collects_audits_and_reports_update(policy, tmp_path, monkeypat
     val_path.write_text(json.dumps([
         {"start": "Mid", "target": "Goal", "shortest_distance": 1},
     ]), encoding="utf-8")
-    monkeypatch.setattr(grpo, "WikiGamePolicy", lambda **kwargs: WikiGamePolicy(
+    monkeypatch.setattr(trainer, "WikiGamePolicy", lambda **kwargs: WikiGamePolicy(
         model=deepcopy(policy.model), tokenizer=policy.tokenizer, **kwargs,
     ))
 
